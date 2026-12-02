@@ -17,28 +17,25 @@ import {
   ConfigMapModel,
   RoleBindingModel,
   RoleModel,
-  ClusterServiceVersionModel,
   DeploymentModel,
   JobModel,
-  NMStateModel,
   NamespaceModel,
   NetworkAttachmentDefinitionModel,
+  NodeNetworkConfigurationEnactmentModel,
   NodeNetworkConfigurationPolicyModel,
   NodeNetworkStateModel,
-  OperatorGroupModel,
   PodModel,
   StorageClusterModel,
-  SubscriptionModel,
 } from './k8s-resources';
+import { installNmstate as installSharedNmstate } from './nmstate-install';
 import {
   K8sObject,
-  MANAGED_BY,
-  MANAGED_BY_LABEL,
   ODF_NAMESPACE,
   PUBLIC_NAD,
   Plan,
   SHIM_IFACE,
   osdStoppedItself,
+  toolLabels,
   unsettledChecks,
   validationArgs,
 } from './odf-macvlans';
@@ -85,110 +82,66 @@ async function createOrKeep(model: typeof NamespaceModel, data: K8sResourceCommo
 
 // ------------------------------------------------------- NMState install ---
 
-const NMSTATE_NS = 'openshift-nmstate';
-
-/**
- * One-click install of the Kubernetes NMState operator (redhat-operators,
- * stable channel) and its NMState instance. Idempotent.
- */
-export async function installNmstate(progress: Progress): Promise<void> {
-  progress('Creating namespace openshift-nmstate');
-  await createOrKeep(NamespaceModel, {
-    apiVersion: 'v1',
-    kind: 'Namespace',
-    metadata: { name: NMSTATE_NS, labels: { 'openshift.io/cluster-monitoring': 'true' } },
-  });
-  progress('Creating OperatorGroup and Subscription');
-  await createOrKeep(OperatorGroupModel, {
-    apiVersion: 'operators.coreos.com/v1',
-    kind: 'OperatorGroup',
-    metadata: { name: NMSTATE_NS, namespace: NMSTATE_NS },
-    spec: { targetNamespaces: [NMSTATE_NS] },
-  } as K8sResourceCommon);
-  await createOrKeep(SubscriptionModel, {
-    apiVersion: 'operators.coreos.com/v1alpha1',
-    kind: 'Subscription',
-    metadata: { name: 'kubernetes-nmstate-operator', namespace: NMSTATE_NS },
-    spec: {
-      channel: 'stable',
-      name: 'kubernetes-nmstate-operator',
-      source: 'redhat-operators',
-      sourceNamespace: 'openshift-marketplace',
-      installPlanApproval: 'Automatic',
-    },
-  } as K8sResourceCommon);
-  progress('Waiting for the NMState operator to install');
-  await poll('the NMState operator', 15 * 60_000, 10_000, async () => {
-    const sub = (await k8sGet({ model: SubscriptionModel, name: 'kubernetes-nmstate-operator', ns: NMSTATE_NS })) as {
-      status?: { installedCSV?: string };
-    };
-    const csvName = sub.status?.installedCSV;
-    if (!csvName) return undefined;
-    try {
-      const csv = (await k8sGet({ model: ClusterServiceVersionModel, name: csvName, ns: NMSTATE_NS })) as {
-        status?: { phase?: string };
-      };
-      return csv.status?.phase === 'Succeeded' ? true : undefined;
-    } catch {
-      return undefined;
-    }
-  });
-  progress('Creating the NMState instance');
-  await poll('the NMState API', 5 * 60_000, 5_000, async () => {
-    try {
-      await createOrKeep(NMStateModel, { apiVersion: 'nmstate.io/v1', kind: 'NMState', metadata: { name: 'nmstate' } });
-      return true;
-    } catch (e) {
-      if (isMissingCrd(e)) return undefined;
-      throw e;
-    }
-  });
-  progress('Waiting for nodes to report their interfaces');
-  await poll('NodeNetworkState reports', 10 * 60_000, 10_000, async () => {
-    try {
-      const nns = await k8sListItems({ model: NodeNetworkStateModel, queryParams: {} });
-      return nns.length > 0 ? true : undefined;
-    } catch {
-      return undefined;
-    }
-  });
-}
+/** One-click NMState install; see the shared nmstate-install.ts. */
+export const installNmstate = (progress: Progress): Promise<void> => installSharedNmstate(progress, 'oct-odf-macvlans');
 
 // ------------------------------------------------------------- applying ---
 
-async function createOrReplace(model: typeof NamespaceModel, obj: K8sObject): Promise<void> {
+/** Creates the object, or replaces the spec (and adds the labels) of an existing one. Returns its generation. */
+async function createOrReplace(model: typeof NamespaceModel, obj: K8sObject): Promise<number> {
   try {
-    await k8sCreate({ model, data: obj as unknown as K8sResourceCommon });
+    const created = await k8sCreate({ model, data: obj as unknown as K8sResourceCommon });
+    return created.metadata?.generation ?? 1;
   } catch (e) {
     if (errorCode(e) !== 409) throw e;
     const cur = (await k8sGet({ model, name: obj.metadata.name, ns: obj.metadata.namespace })) as K8sResourceCommon & {
       spec?: unknown;
     };
-    await k8sPatch({ model, resource: cur, data: [{ op: 'replace', path: '/spec', value: obj.spec }] });
+    const updated = (await k8sPatch({
+      model,
+      resource: cur,
+      data: [
+        { op: 'add', path: '/metadata/labels', value: { ...cur.metadata?.labels, ...obj.metadata.labels } },
+        { op: 'replace', path: '/spec', value: obj.spec },
+      ],
+    })) as K8sResourceCommon;
+    return updated.metadata?.generation ?? 0;
   }
 }
 
 type Condition = { type?: string; status?: string; reason?: string; message?: string };
+type Enactment = { status?: { policyGeneration?: number; conditions?: Condition[] } };
 
-/** Creates the host policies and waits until NMState reports each one Available. */
-export async function applyPolicies(plan: Plan, progress: Progress): Promise<void> {
-  for (const p of plan.policies) {
-    progress(`Creating NodeNetworkConfigurationPolicy ${p.metadata.name}`);
-    await createOrReplace(NodeNetworkConfigurationPolicyModel, p);
-  }
-  for (const p of plan.policies) {
-    await poll(`policy ${p.metadata.name}`, 10 * 60_000, 5_000, async () => {
-      const cur = (await k8sGet({ model: NodeNetworkConfigurationPolicyModel, name: p.metadata.name })) as {
-        status?: { conditions?: Condition[] };
-      };
-      const conds = cur.status?.conditions || [];
-      const degraded = conds.find((c) => c.type === 'Degraded' && c.status === 'True');
-      if (degraded) {
-        throw new Error(`NMState could not apply ${p.metadata.name}: ${degraded.message || degraded.reason}. Nothing was changed in ODF.`);
+/**
+ * Applies the per-node host policies one node at a time: each policy must be
+ * Available on its node (for the generation just written) before the next
+ * one is created. Stops at the first failure.
+ */
+export async function applyPolicies(policies: K8sObject[], progress: Progress): Promise<void> {
+  for (let i = 0; i < policies.length; i++) {
+    const name = policies[i].metadata.name;
+    const step = `Node ${i + 1} of ${policies.length}`;
+    progress(`${step}: applying ${name}`);
+    const generation = await createOrReplace(NodeNetworkConfigurationPolicyModel, policies[i]);
+    await poll(`policy ${name}`, 10 * 60_000, 5_000, async () => {
+      // The enactment is the per-node result; its policyGeneration tells a
+      // result for this write apart from an earlier one.
+      const [nnce] = (await k8sListItems({
+        model: NodeNetworkConfigurationEnactmentModel,
+        queryParams: { labelSelector: { matchLabels: { 'nmstate.io/policy': name } } },
+      })) as Enactment[];
+      const current = (nnce?.status?.policyGeneration ?? 0) >= generation;
+      const cond = (type: string) => nnce?.status?.conditions?.find((c) => c.type === type && c.status === 'True');
+      const failed = current ? cond('Failing') || cond('Aborted') : undefined;
+      if (failed) {
+        const left = policies.slice(i + 1).map((x) => x.metadata.name);
+        throw new Error(
+          `NMState could not apply ${name}: ${failed.message || failed.reason}. Stopped; ${left.length ? `not applied yet: ${left.join(', ')}. ` : ''}Nothing was changed in ODF.`,
+        );
       }
-      const available = conds.find((c) => c.type === 'Available' && c.status === 'True');
-      progress(`Waiting for NMState to apply ${p.metadata.name}${available ? ' — done' : ''}`);
-      return available ? true : undefined;
+      const done = current && !!cond('Available');
+      progress(`${step}: waiting for NMState to apply ${name}${done ? ' — done' : ''}`);
+      return done ? true : undefined;
     });
   }
 }
@@ -201,10 +154,10 @@ export async function createNads(plan: Plan, progress: Progress): Promise<void> 
 }
 
 /** Confirms every node reports the shim with its planned address. */
-export async function verifyShims(plan: Plan, progress: Progress): Promise<void> {
+export async function verifyShims(shimIps: Record<string, string>, progress: Progress): Promise<void> {
   await poll('the public-network shim on every node', 5 * 60_000, 5_000, async () => {
     const missing: string[] = [];
-    for (const [node, ip] of Object.entries(plan.shimIps)) {
+    for (const [node, ip] of Object.entries(shimIps)) {
       const nns = (await k8sGet({ model: NodeNetworkStateModel, name: node })) as {
         status?: { currentState?: { interfaces?: Array<{ name?: string; ipv4?: { address?: Array<{ ip?: string }> } }> } };
       };
@@ -393,7 +346,7 @@ async function cleanupValidationObjects(): Promise<void> {
  * openshift-storage, for the duration of the test.
  */
 async function grantValidation(sa: string): Promise<void> {
-  const labels = { [MANAGED_BY_LABEL]: MANAGED_BY };
+  const labels = toolLabels();
   await createOrKeep(RoleModel, {
     apiVersion: 'rbac.authorization.k8s.io/v1',
     kind: 'Role',
@@ -422,7 +375,7 @@ export async function runValidation(clusterNetwork: boolean, hostCheckOnly: bool
   const image = tpl?.containers?.[0]?.image;
   const sa = tpl?.serviceAccountName;
   if (!image || !sa) throw new Error('Could not read the image and service account of deployment rook-ceph-operator.');
-  const labels = { [MANAGED_BY_LABEL]: MANAGED_BY };
+  const labels = toolLabels();
   progress('Preparing the Multus validation test');
   await cleanupValidationObjects();
   await grantValidation(sa);
