@@ -14,13 +14,13 @@ Do not add Community Tools category nav here. Users open this page from the stor
 
 Display name is **ODF Macvlans**. No PVC, no sidecar, no RBAC in the bundle: every API call runs as the logged-in console user (cluster-admin) through the Console SDK proxy.
 
-**Current version:** `0.1.1` (package.json / consolePlugin.version).
+**Current version:** `0.2.0` (package.json / consolePlugin.version).
 
 ## What it does
 
 Moves OpenShift Data Foundation (Ceph) traffic from the pod network onto dedicated macvlan networks, following Red Hat's "Enabling Multus support on an existing OpenShift Data Foundation cluster" (ODF **4.21+**). The user picks a node interface and gives a VLAN ID (optional) and a CIDR for the public network and, optionally, the cluster network. The tool:
 
-1. Creates one `NodeNetworkConfigurationPolicy` per worker node (`oct-odf-macvlans-<node>`): VLAN interfaces `<iface>.<vlan>` plus a macvlan shim `odf-pub-shim` (mode bridge, promiscuous) with a static IP on the public network, so the host (CSI node plugin) can reach Ceph pods. Waits for each policy to be Available.
+1. Creates one `NodeNetworkConfigurationPolicy` per worker node (`oct-odf-macvlans-<node>`): VLAN interfaces `<iface>.<vlan>` plus a macvlan shim `odf-pub-shim` (mode bridge, promiscuous) with a static IP on the public network, so the host (CSI node plugin) can reach Ceph pods. One node at a time: each policy's enactment must be Available for the generation just written before the next policy is created; the first failure stops the rollout. Re-applying (VLAN or interface changed) adds `state: absent` entries for VLAN interfaces the previous version of the policy declared, unless they are in use (`interfacesInUse`): declared or referenced (bridge/bond port, `base-iface`) by another NNCP, the `master`/`device` of a NAD that isn't this tool's (NADs are watched cluster-wide), or, in NodeNetworkState, a port of something or the base of anything other than the shim. `validatePlan` (`existingVlan`) refuses a VLAN whose interface is in br-ex's chain on a target node, or already exists on a target node (not declared by this tool's policy for that node) under another name, with a controller, a non-link-local address, something other than the shim on it, or in `interfacesInUse`. A bare leftover (failed rollout, or the tool's policies deleted: NMState keeps the interface) is accepted with a note (`planNotes`) that the policy takes it over. Policy names over 63 characters (long node FQDNs) are cut with a hash suffix: NMState copies the name into the enactment's `nmstate.io/policy` label.
 2. Creates NADs `openshift-storage/odf-public-network` and `odf-cluster-network`: macvlan bridge + whereabouts (the only supported CNI/IPAM).
 3. Verifies every node reports the shim with its planned IP.
 4. Runs Rook's Multus validation tool (optional, on by default): a Job with the image and service account of `deploy/rook-ceph-operator` running `rook multus validation run`. It pulls `quay.io/nginx/nginx-unprivileged`. The tool sets `blockOwnerDeletion` on its test objects, which OpenShift only allows with `update` on `configmaps/finalizers`; the Rook operator's account lacks it, so the page creates a Role/RoleBinding `oct-odf-macvlans-validation` (that one verb, `openshift-storage` only) before the Job and deletes it afterwards. A failed test's objects are removed by deleting `multus-validation-test-owner`.
@@ -29,11 +29,17 @@ Moves OpenShift Data Foundation (Ceph) traffic from the pod network onto dedicat
 7. Settles Ceph. While Rook rolls the OSDs, OSDs on the old and new networks can't heartbeat each other. Some get marked down more than `osd_max_markdown_count` times and their `ceph-osd` exits, but the pod stays Ready (Rook's wrapper sleeps). The tool finds them by their log, restarts them one at a time, and waits for a fresh CephCluster health report with no `OSD_DOWN` / `PG_AVAILABILITY`.
 8. Restarts MDS pods that are not on the public network, one at a time.
 
-Once the StorageCluster uses this tool's NADs, the page shows a status card instead of the form. From there the user can re-run steps 6-8 (for example after a page reload) or run the validation tool in `--host-check-only` mode. Stale `osd_failure` slow ops on a mon after the switch only clear when that mon restarts. The tool does not do this.
+Once the StorageCluster uses this tool's NADs, the page shows a status card instead of the form. From there the user can re-run steps 6-8 (for example after a page reload) or run the validation tool in `--host-check-only` mode. Target nodes (schedulable workers) without a shim policy, such as workers added later, are listed with a button that creates their policies (copied from an existing one, next free shim IPs) the same one-node-at-a-time way. Stale `osd_failure` slow ops on a mon after the switch only clear when that mon restarts. The tool does not do this.
 
-**Address plan:** each CIDR is split in half. The lower half is for node shims (first node `.11`, then `+1` per node, sorted by name), the upper half is the whereabouts pod range (`exclude` = lower half). The same layout is used by existing hand-built Multus clusters.
+**Overlap checks** (`reservedRanges`): the CIDRs must not overlap the cluster/service networks (`Network` status), the machine networks (install-config in `kube-system/cluster-config-v1` and `Infrastructure.status.platformStatus.*.machineNetworks`), the API/ingress VIPs (`platformStatus.*.apiServerInternalIP(s)` / `ingressIP(s)`), node InternalIPs, every IPv4 subnet already on a node, and each node's default gateway and DNS servers (NodeNetworkState). The shim's prefix route would otherwise capture that traffic.
 
-If NMState is missing, the page offers a one-click install (Subscription `kubernetes-nmstate-operator`, channel `stable`, `redhat-operators`, plus the `NMState` instance).
+**Parent interface:** interfaces in br-ex's uplink chain (`brExChain`) are offered for VLANs only; an untagged network on them is refused (a macvlan can't sit on an OVS port, a VLAN on it works).
+
+**Labels:** every runtime object (NNCPs, NADs, validation Role/RoleBinding/Job) gets `app.kubernetes.io/managed-by: oct-odf-macvlans` and `communitytools.io/extension: oct-odf-macvlans`.
+
+**Address plan:** each CIDR is split in half. The lower half is for node shims (first node `.11`, then `+1` per node, sorted by name; a re-apply keeps each node's current shim IP while it is in the lower half and never reuses an IP that this tool's policy on another node, such as a cordoned worker, still holds), the upper half is the whereabouts pod range (`exclude` = lower half). The same layout is used by existing hand-built Multus clusters.
+
+If NMState is missing, the page offers a one-click install (`src/utils/nmstate-install.ts`, kept byte-identical with oct-network-bond, -bridge and -vlan: reuses an existing `kubernetes-nmstate-operator` Subscription, gives the Subscription's namespace an OperatorGroup (and the Namespace for a new install) only when it has none and stops with a message when it has more than one (not checked for a reused Subscription whose installed CSV has Succeeded), takes the catalog source and channel from the package's PackageManifests (`redhat-operators` preferred when several catalogs carry it), plus the `NMState` instance).
 
 ## Exposed modules
 
@@ -53,7 +59,7 @@ If NMState is missing, the page offers a one-click install (Subscription `kubern
 ## Safety rules
 
 - ODF is changed only after every node policy is Available and every shim is up; a failed policy stops before ODF is touched.
-- There is no "revert": ODF does not document moving back from Multus to the pod network.
+- Moving ODF onto Multus is one-way. There is no "revert" and none should be added: ODF does not support moving back from Multus to the pod network.
 - Never hardcode interfaces, VLANs, CIDRs or StorageCluster names (`oct-no-env-hardcoding.mdc`); everything comes from the form or the live cluster.
 - The shim goes on every schedulable worker (where the ODF CSI node plugin runs), not only storage nodes.
 

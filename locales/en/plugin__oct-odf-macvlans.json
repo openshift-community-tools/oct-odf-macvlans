@@ -78,5 +78,11 @@
   "Wait for OSDs to move": "Wait for OSDs to move",
   "What happens": "What happens",
   "skipped": "skipped",
-  "{{csv}} cannot switch a running cluster to Multus; ODF 4.21 or later is required.": "{{csv}} cannot switch a running cluster to Multus; ODF 4.21 or later is required."
+  "{{csv}} cannot switch a running cluster to Multus; ODF 4.21 or later is required.": "{{csv}} cannot switch a running cluster to Multus; ODF 4.21 or later is required.",
+  "The new nodes have their shim.": "The new nodes have their shim.",
+  "Some worker nodes have no shim": "Some worker nodes have no shim",
+  "The ODF CSI plugin on these nodes cannot reach Ceph until they get a shim on the public network: {{nodes}}.": "The ODF CSI plugin on these nodes cannot reach Ceph until they get a shim on the public network: {{nodes}}.",
+  "Create the missing shims": "Create the missing shims",
+  "carries br-ex: VLANs only": "carries br-ex: VLANs only",
+  "Reading the existing NodeNetworkConfigurationPolicies.": "Reading the existing NodeNetworkConfigurationPolicies."
 }

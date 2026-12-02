@@ -46,7 +46,9 @@ import './odf-macvlans.css';
 import {
   CephClusterModel,
   ClusterServiceVersionModel,
+  ConfigMapModel,
   CustomResourceDefinitionModel,
+  InfrastructureModel,
   NetworkAttachmentDefinitionModel,
   NetworkConfigModel,
   NodeModel,
@@ -57,6 +59,8 @@ import {
   gvk,
 } from '../utils/k8s-resources';
 import {
+  ClusterSources,
+  K8sObject,
   MANAGED_BY,
   MANAGED_BY_LABEL,
   NodeNetworkStateLite,
@@ -66,8 +70,13 @@ import {
   buildPlan,
   formatCidr,
   interfaceChoices,
+  interfacesInUse,
+  missingShimPolicies,
+  NadLite,
   odfVersionSupported,
   parseCidr,
+  planNotes,
+  reservedRanges,
   splitCidr,
   storageClusterPatch,
   targetNodes,
@@ -105,10 +114,14 @@ type NodeKind = K8sResourceCommon & {
   spec?: { unschedulable?: boolean };
   status?: { addresses?: Array<{ type: string; address: string }> };
 };
-type PolicyKind = K8sResourceCommon & { status?: { conditions?: Array<{ type?: string; status?: string; message?: string }> } };
-type NetworkConfigKind = K8sResourceCommon & {
-  status?: { clusterNetwork?: Array<{ cidr: string }>; serviceNetwork?: string[] };
+type PolicyKind = K8sResourceCommon & {
+  spec?: Record<string, unknown>;
+  status?: { conditions?: Array<{ type?: string; status?: string; message?: string }> };
 };
+type NetworkConfigKind = K8sResourceCommon & NonNullable<ClusterSources['network']>;
+type InfrastructureKind = K8sResourceCommon & NonNullable<ClusterSources['infrastructure']>;
+type ConfigMapKind = K8sResourceCommon & { data?: Record<string, string> };
+type NadKind = K8sResourceCommon & { spec?: { config?: string } };
 
 type PodKind = K8sResourceCommon & {
   metadata: { labels?: Record<string, string>; annotations?: Record<string, string>; deletionTimestamp?: string };
@@ -159,13 +172,18 @@ const OdfMacvlansPage: FC = () => {
   });
   const [nodeList] = useK8sWatchResource<NodeKind[]>({ groupVersionKind: gvk(NodeModel), isList: true });
   const [netConfig] = useK8sWatchResource<NetworkConfigKind>({ groupVersionKind: gvk(NetworkConfigModel), name: 'cluster' });
-  const [policies] = useK8sWatchResource<PolicyKind[]>({
-    groupVersionKind: gvk(NodeNetworkConfigurationPolicyModel), isList: true,
-    selector: { matchLabels: { [MANAGED_BY_LABEL]: MANAGED_BY } },
+  const [infra] = useK8sWatchResource<InfrastructureKind>({ groupVersionKind: gvk(InfrastructureModel), name: 'cluster' });
+  // The installer's install-config holds the machine network(s) on every platform.
+  const [installCm] = useK8sWatchResource<ConfigMapKind>({
+    groupVersionKind: gvk(ConfigMapModel), namespace: 'kube-system', name: 'cluster-config-v1',
   });
-  const [nads] = useK8sWatchResource<K8sResourceCommon[]>({
-    groupVersionKind: gvk(NetworkAttachmentDefinitionModel), namespace: ODF_NAMESPACE, isList: true,
-    selector: { matchLabels: { [MANAGED_BY_LABEL]: MANAGED_BY } },
+  // All policies: this tool's, plus the interfaces other policies declare (never removed on re-apply).
+  const [allPolicies, policiesLoaded, policiesError] = useK8sWatchResource<PolicyKind[]>({
+    groupVersionKind: gvk(NodeNetworkConfigurationPolicyModel), isList: true,
+  });
+  // All NADs: this tool's, plus the interfaces other NADs attach pods to (never removed on re-apply).
+  const [allNads] = useK8sWatchResource<NadKind[]>({
+    groupVersionKind: gvk(NetworkAttachmentDefinitionModel), isList: true,
   });
   const [cephPods] = useK8sWatchResource<PodKind[]>({
     groupVersionKind: gvk(PodModel), namespace: ODF_NAMESPACE, isList: true,
@@ -189,6 +207,7 @@ const OdfMacvlansPage: FC = () => {
   const [nmstateInstalling, setNmstateInstalling] = useState(false);
   const [nmstateMessage, setNmstateMessage] = useState('');
   const [nmstateError, setNmstateError] = useState('');
+  const [addingShims, setAddingShims] = useState(false);
 
   const storageCluster = (scList || [])[0];
   const ceph = (cephList || [])[0];
@@ -202,15 +221,21 @@ const OdfMacvlansPage: FC = () => {
   const nodes = useMemo(() => targetNodes((nodeList || []) as never), [nodeList]);
   const choices = useMemo(() => interfaceChoices(nnsList || [], nodes), [nnsList, nodes]);
 
-  const reservedCidrs = useMemo(() => {
-    const r: string[] = [];
-    (netConfig?.status?.clusterNetwork || []).forEach((c) => r.push(c.cidr));
-    (netConfig?.status?.serviceNetwork || []).forEach((c) => r.push(c));
-    (nodeList || []).forEach((n) =>
-      (n.status?.addresses || []).filter((a) => a.type === 'InternalIP' && !a.address.includes(':')).forEach((a) => r.push(`${a.address}/32`)),
-    );
-    return r;
-  }, [netConfig, nodeList]);
+  const reserved = useMemo(
+    () => reservedRanges({ network: netConfig, infrastructure: infra, installConfig: installCm?.data?.['install-config'], nodes: nodeList || [], nnsList: nnsList || [] }),
+    [netConfig, infra, installCm, nodeList, nnsList],
+  );
+  const policies = (allPolicies || []).filter((p) => p.metadata?.labels?.[MANAGED_BY_LABEL] === MANAGED_BY);
+  const ownPolicies = policies as unknown as K8sObject[];
+  const nads = (allNads || []).filter((n) => n.metadata?.namespace === ODF_NAMESPACE && n.metadata?.labels?.[MANAGED_BY_LABEL] === MANAGED_BY);
+  const otherInterfaces = useMemo(
+    () => interfacesInUse(
+      (allPolicies || []).filter((p) => p.metadata?.labels?.[MANAGED_BY_LABEL] !== MANAGED_BY) as unknown as K8sObject[],
+      nnsList || [],
+      (allNads || []) as NadLite[],
+    ),
+    [allPolicies, nnsList, allNads],
+  );
 
   const input: PlanInput = {
     iface,
@@ -218,10 +243,16 @@ const OdfMacvlansPage: FC = () => {
     publicNet: { vlan: pubVlan, cidr: pubCidr },
     clusterEnabled,
     clusterNet: { vlan: cluVlan, cidr: cluCidr },
-    reservedCidrs,
+    reserved,
+    brExNodes: choices.find((c) => c.name === iface)?.brExNodes,
+    previousPolicies: ownPolicies,
+    otherInterfaces,
+    nnsList: nnsList || [],
   };
   const issues = validatePlan(input);
   const issueFor = (field: string) => issues.find((i) => i.field === field)?.message;
+  const notes = issues.length === 0 ? planNotes(input) : [];
+  const noteFor = (field: string) => notes.find((i) => i.field === field)?.message;
   const plan = issues.length === 0 ? buildPlan(input) : undefined;
 
   const blockers: string[] = [];
@@ -230,7 +261,11 @@ const OdfMacvlansPage: FC = () => {
   if (odfCsv && !odfVersionSupported(odfCsv))
     blockers.push(t('{{csv}} cannot switch a running cluster to Multus; ODF 4.21 or later is required.', { csv: odfCsv }));
   if (!nmstateReady) blockers.push(t('The NMState operator is required to configure the node interfaces.'));
-  const busy = running || hostChecking;
+  // The plan keeps shim IPs and in-use interfaces from the existing policies, so wait for them.
+  else if (!policiesLoaded) blockers.push(policiesError ? errorMessage(policiesError) : t('Reading the existing NodeNetworkConfigurationPolicies.'));
+  const busy = running || hostChecking || addingShims;
+  // Workers added after the switch have no shim, so the CSI plugin there cannot reach Ceph.
+  const missingShims = missingShimPolicies(ownMultus ? ownPolicies : [], ownMultus ? nodes : [], policiesLoaded);
   const canApply = !!plan && blockers.length === 0 && confirmed && !busy;
   const started = steps.some((st) => st !== 'pending');
   // Once ODF is on Multus the form is replaced by a status card, except while
@@ -291,9 +326,9 @@ const OdfMacvlansPage: FC = () => {
     setValidationOutput('');
     const post = postSwitchActions();
     runSteps(0, [
-      () => applyPolicies(plan, setStepMessage),
+      () => applyPolicies(plan.policies, setStepMessage),
       () => createNads(plan, setStepMessage),
-      () => verifyShims(plan, setStepMessage),
+      () => verifyShims(plan.shimIps, setStepMessage),
       validate
         ? async () => setValidationOutput(await runValidation(clusterEnabled, false, setStepMessage))
         : null,
@@ -303,6 +338,20 @@ const OdfMacvlansPage: FC = () => {
   };
 
   const onFinish = () => runSteps(POST_SWITCH_FROM, postSwitchActions());
+
+  const onAddShims = async () => {
+    setAddingShims(true);
+    setRunError('');
+    try {
+      await applyPolicies(missingShims.policies, setStepMessage);
+      await verifyShims(missingShims.shimIps, setStepMessage);
+      setStepMessage(t('The new nodes have their shim.'));
+    } catch (e) {
+      setRunError(errorMessage(e));
+    } finally {
+      setAddingShims(false);
+    }
+  };
 
   const onHostCheck = async () => {
     setHostChecking(true);
@@ -468,6 +517,28 @@ const OdfMacvlansPage: FC = () => {
                         </DescriptionListGroup>
                       </DescriptionList>
                     </StackItem>
+                    {missingShims.nodes.length > 0 && (
+                      <StackItem>
+                        <Alert isInline variant="warning" title={t('Some worker nodes have no shim')}>
+                          <Stack hasGutter>
+                            <StackItem>
+                              {t('The ODF CSI plugin on these nodes cannot reach Ceph until they get a shim on the public network: {{nodes}}.', {
+                                nodes: missingShims.nodes.map((n) => (missingShims.shimIps[n] ? `${n} (${missingShims.shimIps[n]})` : n)).join(', '),
+                              })}
+                            </StackItem>
+                            {missingShims.error ? (
+                              <StackItem>{missingShims.error}</StackItem>
+                            ) : (
+                              <StackItem>
+                                <Button variant="secondary" onClick={onAddShims} isDisabled={busy} isLoading={addingShims}>
+                                  {t('Create the missing shims')}
+                                </Button>
+                              </StackItem>
+                            )}
+                          </Stack>
+                        </Alert>
+                      </StackItem>
+                    )}
                     <StackItem>
                       <HelperText>
                         <HelperTextItem>
@@ -485,7 +556,7 @@ const OdfMacvlansPage: FC = () => {
                         </Button>
                       </ActionGroup>
                     </StackItem>
-                    {hostChecking && stepMessage && <StackItem className="odfm-muted">{stepMessage}</StackItem>}
+                    {(hostChecking || addingShims) && stepMessage && <StackItem className="odfm-muted">{stepMessage}</StackItem>}
                   </Stack>
                 </CardBody>
               </Card>
@@ -508,7 +579,7 @@ const OdfMacvlansPage: FC = () => {
                         <FormSelectOption
                           key={c.name}
                           value={c.name}
-                          label={`${c.name} (${c.type}${c.controller ? `, in ${c.controller}` : ''})`}
+                          label={`${c.name} (${c.type}${c.controller ? `, in ${c.controller}` : ''})${c.brExNodes.length ? ` — ${t('carries br-ex: VLANs only')}` : ''}`}
                         />
                       ))}
                     </FormSelect>
@@ -528,6 +599,7 @@ const OdfMacvlansPage: FC = () => {
                     <TextInput id="odfm-pub-vlan" value={pubVlan} onChange={(_e, v) => setPubVlan(v)} placeholder={t('Empty for untagged')}
                       validated={issueFor('public-vlan') ? 'error' : 'default'} />
                     {issueFor('public-vlan') && <FormHelperText><HelperText><HelperTextItem variant="error">{issueFor('public-vlan')}</HelperTextItem></HelperText></FormHelperText>}
+                    {noteFor('public-vlan') && <FormHelperText><HelperText><HelperTextItem>{noteFor('public-vlan')}</HelperTextItem></HelperText></FormHelperText>}
                   </FormGroup>
                   <FormGroup label={t('CIDR')} isRequired fieldId="odfm-pub-cidr">
                     <TextInput id="odfm-pub-cidr" value={pubCidr} onChange={(_e, v) => setPubCidr(v)} placeholder="192.168.20.0/24"
@@ -556,6 +628,7 @@ const OdfMacvlansPage: FC = () => {
                         <TextInput id="odfm-clu-vlan" value={cluVlan} onChange={(_e, v) => setCluVlan(v)} placeholder={t('Empty for untagged')}
                           validated={issueFor('cluster-vlan') ? 'error' : 'default'} />
                         {issueFor('cluster-vlan') && <FormHelperText><HelperText><HelperTextItem variant="error">{issueFor('cluster-vlan')}</HelperTextItem></HelperText></FormHelperText>}
+                        {noteFor('cluster-vlan') && <FormHelperText><HelperText><HelperTextItem>{noteFor('cluster-vlan')}</HelperTextItem></HelperText></FormHelperText>}
                       </FormGroup>
                       <FormGroup label={t('CIDR')} isRequired fieldId="odfm-clu-cidr">
                         <TextInput id="odfm-clu-cidr" value={cluCidr} onChange={(_e, v) => setCluCidr(v)} placeholder="192.168.21.0/24"

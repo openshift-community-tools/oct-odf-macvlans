@@ -35,6 +35,8 @@ export const NodeModel = model(undefined, 'v1', 'Node', 'nodes', false, 'N');
 export const PodModel = model(undefined, 'v1', 'Pod', 'pods', true, 'P');
 export const NamespaceModel = model(undefined, 'v1', 'Namespace', 'namespaces', false, 'NS');
 export const NetworkConfigModel = model('config.openshift.io', 'v1', 'Network', 'networks', false, 'NET');
+/** API/ingress VIPs and, on some platforms, the machine networks. */
+export const InfrastructureModel = model('config.openshift.io', 'v1', 'Infrastructure', 'infrastructures', false, 'INFRA');
 export const OperatorGroupModel = model('operators.coreos.com', 'v1', 'OperatorGroup', 'operatorgroups', true, 'OG');
 export const SubscriptionModel = model('operators.coreos.com', 'v1alpha1', 'Subscription', 'subscriptions', true, 'SUB');
 export const DeploymentModel = model('apps', 'v1', 'Deployment', 'deployments', true, 'D');
