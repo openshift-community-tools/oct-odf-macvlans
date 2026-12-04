@@ -5,7 +5,7 @@
 Console plugin that moves OpenShift Data Foundation (Ceph) traffic from the pod network onto dedicated macvlan networks, the way Red Hat documents for existing clusters ("Enabling Multus support on an existing OpenShift Data Foundation cluster", ODF 4.21 and later).
 
 - **Plugin ID:** `oct-odf-macvlans`
-- **Version:** `0.2.0`
+- **Version:** `0.2.1`
 - **Route:** `/community-tools/storage/odf-macvlans` (Community Tools → Storage → ODF Macvlans)
 
 ## What you provide
