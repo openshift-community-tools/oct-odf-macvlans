@@ -1,6 +1,6 @@
 # oct-odf-macvlans — Implementation Phases
 
-- [x] Phase 1: Scaffold (package.json, webpack, Containerfile, nginx, console-extensions, deploy/, .cursor/rules, AGENTS.md, README)
+- [x] Phase 1: Scaffold (package.json, webpack, Containerfile, nginx, console-extensions, deploy/, AGENTS.md, README)
 - [x] Phase 2: Planning logic + unit tests (CIDR split, validation, NNCP/NAD/StorageCluster builders, interface discovery)
 - [x] Phase 3: Cluster actions (NMState one-click install, apply + wait, NADs, shim check, StorageCluster patch, OSD wait, MDS restart)
 - [x] Phase 4: Page (prerequisites, form, review, apply progress, inventory) + i18n
