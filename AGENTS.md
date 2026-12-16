@@ -68,7 +68,7 @@ If NMState is missing, the page offers a one-click install (`src/utils/nmstate-i
 
 - ODF is changed only after every node policy is Available and every shim is up; a failed policy stops before ODF is touched.
 - Moving ODF onto Multus is one-way. There is no "revert" and none should be added: ODF does not support moving back from Multus to the pod network.
-- Never hardcode interfaces, VLANs, CIDRs or StorageCluster names (`oct-no-env-hardcoding.mdc`); everything comes from the form or the live cluster.
+- Never hardcode interfaces, VLANs, CIDRs or StorageCluster names ([guide 8.6](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#86-no-environment-hardcoding)); everything comes from the form or the live cluster.
 - The shim goes on every schedulable worker (where the ODF CSI node plugin runs), not only storage nodes.
 
 ## Releasing
